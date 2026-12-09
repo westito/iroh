@@ -16,7 +16,7 @@
 //! - Sends the completed report to the net_report actor.
 
 #[cfg(not(wasm_browser))]
-use std::net::{SocketAddrV4, SocketAddrV6};
+use std::net::{Ipv6Addr, SocketAddrV4, SocketAddrV6};
 use std::{
     collections::BTreeSet,
     net::{IpAddr, SocketAddr},
@@ -666,6 +666,8 @@ fn get_quic_port(relay: &RelayConfig) -> Option<u16> {
 pub(super) enum GetRelayAddrError {
     #[error("No valid hostname in the relay URL")]
     InvalidHostname,
+    #[error("Invalid QUIC address discovery host {host:?}")]
+    InvalidQuicHost { host: String },
     #[error("No suitable relay address found for {url} ({addr_type})")]
     NoAddrFound {
         url: RelayUrl,
@@ -681,36 +683,75 @@ pub(super) enum GetRelayAddrError {
     MissingPort,
 }
 
-/// Returns the IP address to use to communicate to this relay for quic.
+/// Returns the host of the relay's QUIC address discovery server.
+///
+/// This is the [`RelayQuicConfig::host`] when set, and the host of the relay URL otherwise.
+///
+/// [`RelayQuicConfig::host`]: iroh_relay::RelayQuicConfig::host
+#[cfg(not(wasm_browser))]
+pub(super) fn get_quic_host(relay: &RelayConfig) -> Result<url::Host<String>, GetRelayAddrError> {
+    match relay.quic.as_ref().and_then(|quic| quic.host.as_deref()) {
+        Some(host) => parse_quic_host(host).ok_or_else(|| {
+            e!(GetRelayAddrError::InvalidQuicHost {
+                host: host.to_string()
+            })
+        }),
+        None => relay
+            .url
+            .host()
+            .map(|host| host.to_owned())
+            .ok_or_else(|| e!(GetRelayAddrError::InvalidHostname)),
+    }
+}
+
+/// Parses a QUIC address discovery host: a DNS name, an IPv4 address, or an IPv6 address
+/// with or without brackets.
+#[cfg(not(wasm_browser))]
+fn parse_quic_host(host: &str) -> Option<url::Host<String>> {
+    if let Ok(ip) = host.parse::<Ipv6Addr>() {
+        return Some(url::Host::Ipv6(ip));
+    }
+    url::Host::parse(host).ok()
+}
+
+/// Returns the IPv4 address to use to communicate to this relay for quic.
+///
+/// `host` is the host of the QUIC address discovery server, see [`get_quic_host`].
 #[cfg(not(wasm_browser))]
 pub(super) async fn get_relay_addr_ipv4(
     dns_resolver: &DnsResolver,
     relay: &RelayConfig,
+    host: &url::Host<String>,
 ) -> Result<SocketAddrV4, GetRelayAddrError> {
     let port = get_quic_port(relay).ok_or_else(|| e!(GetRelayAddrError::MissingPort))?;
-    relay_lookup_ipv4_staggered(dns_resolver, relay, port).await
+    relay_lookup_ipv4_staggered(dns_resolver, relay, host, port).await
 }
 
+/// Returns the IPv6 address to use to communicate to this relay for quic.
+///
+/// `host` is the host of the QUIC address discovery server, see [`get_quic_host`].
 #[cfg(not(wasm_browser))]
 pub(super) async fn get_relay_addr_ipv6(
     dns_resolver: &DnsResolver,
     relay: &RelayConfig,
+    host: &url::Host<String>,
 ) -> Result<SocketAddrV6, GetRelayAddrError> {
     let port = get_quic_port(relay).ok_or_else(|| e!(GetRelayAddrError::MissingPort))?;
-    relay_lookup_ipv6_staggered(dns_resolver, relay, port).await
+    relay_lookup_ipv6_staggered(dns_resolver, relay, host, port).await
 }
 
-/// Do a staggared ipv4 DNS lookup based on [`RelayConfig`]
+/// Do a staggared ipv4 DNS lookup of `host` for the [`RelayConfig`]
 ///
 /// `port` is combined with the resolved [`std::net::Ipv4Addr`] to return a [`SocketAddr`]
 #[cfg(not(wasm_browser))]
 async fn relay_lookup_ipv4_staggered(
     dns_resolver: &DnsResolver,
     relay: &RelayConfig,
+    host: &url::Host<String>,
     port: u16,
 ) -> Result<SocketAddrV4, GetRelayAddrError> {
-    match relay.url.host() {
-        Some(url::Host::Domain(hostname)) => {
+    match host {
+        url::Host::Domain(hostname) => {
             trace!(%hostname, "Performing DNS A lookup for relay addr");
             match dns_resolver
                 .lookup_ipv4_staggered(hostname, DNS_TIMEOUT, DNS_STAGGERING_MS)
@@ -732,26 +773,26 @@ async fn relay_lookup_ipv4_staggered(
                 Err(err) => Err(e!(GetRelayAddrError::DnsLookup, err)),
             }
         }
-        Some(url::Host::Ipv4(addr)) => Ok(SocketAddrV4::new(addr, port)),
-        Some(url::Host::Ipv6(_addr)) => Err(e!(GetRelayAddrError::NoAddrFound {
+        url::Host::Ipv4(addr) => Ok(SocketAddrV4::new(*addr, port)),
+        url::Host::Ipv6(_addr) => Err(e!(GetRelayAddrError::NoAddrFound {
             url: relay.url.clone(),
             addr_type: "A",
         })),
-        None => Err(e!(GetRelayAddrError::InvalidHostname)),
     }
 }
 
-/// Do a staggared ipv6 DNS lookup based on [`RelayConfig`]
+/// Do a staggared ipv6 DNS lookup of `host` for the [`RelayConfig`]
 ///
 /// `port` is combined with the resolved [`std::net::Ipv6Addr`] to return a [`SocketAddr`]
 #[cfg(not(wasm_browser))]
 async fn relay_lookup_ipv6_staggered(
     dns_resolver: &DnsResolver,
     relay: &RelayConfig,
+    host: &url::Host<String>,
     port: u16,
 ) -> Result<SocketAddrV6, GetRelayAddrError> {
-    match relay.url.host() {
-        Some(url::Host::Domain(hostname)) => {
+    match host {
+        url::Host::Domain(hostname) => {
             trace!(%hostname, "Performing DNS AAAA lookup for relay addr");
             match dns_resolver
                 .lookup_ipv6_staggered(hostname, DNS_TIMEOUT, DNS_STAGGERING_MS)
@@ -772,12 +813,11 @@ async fn relay_lookup_ipv6_staggered(
                 Err(err) => Err(e!(GetRelayAddrError::DnsLookup, err)),
             }
         }
-        Some(url::Host::Ipv4(_addr)) => Err(e!(GetRelayAddrError::NoAddrFound {
+        url::Host::Ipv4(_addr) => Err(e!(GetRelayAddrError::NoAddrFound {
             url: relay.url.clone(),
             addr_type: "AAAA",
         })),
-        Some(url::Host::Ipv6(addr)) => Ok(SocketAddrV6::new(addr, port, 0, 0)),
-        None => Err(e!(GetRelayAddrError::InvalidHostname)),
+        url::Host::Ipv6(addr) => Ok(SocketAddrV6::new(*addr, port, 0, 0)),
     }
 }
 

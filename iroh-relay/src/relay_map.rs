@@ -292,12 +292,38 @@ fn quic_config() -> Option<RelayQuicConfig> {
 pub struct RelayQuicConfig {
     /// The port on which the connection should be bound to.
     pub port: u16,
+    /// The host of the QUIC address discovery server, when it is not the host of the relay URL.
+    ///
+    /// Set via [`RelayQuicConfig::with_host`]. When `None`, the host of the relay URL is used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
 }
 
 impl RelayQuicConfig {
     /// Creates a new QUIC address discovery configuration with the given port.
     pub fn new(port: u16) -> Self {
-        Self { port }
+        Self { port, host: None }
+    }
+
+    /// Sets the host of the QUIC address discovery server.
+    ///
+    /// By default QUIC address discovery dials the host of the relay URL. Set a separate
+    /// host when the relay's HTTPS endpoint is not reachable over UDP under that name,
+    /// for example because the relay runs behind an HTTP reverse proxy or a CDN, while
+    /// the QUIC address discovery server is reachable directly under another name or
+    /// address.
+    ///
+    /// `host` is a DNS name, an IPv4 address, or an IPv6 address with or without
+    /// brackets, without a port: the port is [`RelayQuicConfig::port`]. A DNS name is
+    /// resolved with the endpoint's DNS resolver, and the QUIC address discovery server
+    /// must present a TLS certificate valid for `host`.
+    ///
+    /// Only QUIC address discovery uses this host. The relay connection and the HTTPS
+    /// latency probes still use the relay URL, and the discovered address and latency
+    /// are still attributed to that relay.
+    pub fn with_host(mut self, host: impl Into<String>) -> Self {
+        self.host = Some(host.into());
+        self
     }
 }
 
@@ -305,6 +331,7 @@ impl Default for RelayQuicConfig {
     fn default() -> Self {
         Self {
             port: DEFAULT_RELAY_QUIC_PORT,
+            host: None,
         }
     }
 }
@@ -352,5 +379,46 @@ mod tests {
 
         map1.extend(&map2);
         assert_eq!(map3, map1);
+    }
+
+    #[test]
+    fn relay_config_serde_without_quic_host() {
+        let url = RelayUrl::from_str("https://relay.example.org").unwrap();
+        let config = RelayConfig::new(url.clone(), Some(RelayQuicConfig::new(7842)));
+
+        let json = serde_json::to_string(&config).unwrap();
+        assert_eq!(
+            json,
+            r#"{"url":"https://relay.example.org/","quic":{"port":7842}}"#
+        );
+        let parsed: RelayConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, config);
+
+        let parsed: RelayConfig =
+            serde_json::from_str(r#"{"url":"https://relay.example.org"}"#).unwrap();
+        assert_eq!(parsed, RelayConfig::from(url));
+        assert_eq!(parsed.quic, Some(RelayQuicConfig::default()));
+        assert_eq!(parsed.quic.unwrap().host, None);
+    }
+
+    #[test]
+    fn relay_config_serde_with_quic_host() {
+        let url = RelayUrl::from_str("https://relay.example.org").unwrap();
+        let config = RelayConfig::new(
+            url,
+            Some(RelayQuicConfig::new(7842).with_host("qad.example.org")),
+        );
+
+        let json = serde_json::to_string(&config).unwrap();
+        assert_eq!(
+            json,
+            r#"{"url":"https://relay.example.org/","quic":{"port":7842,"host":"qad.example.org"}}"#
+        );
+        let parsed: RelayConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, config);
+        assert_eq!(
+            parsed.quic.unwrap().host.as_deref(),
+            Some("qad.example.org")
+        );
     }
 }

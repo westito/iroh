@@ -71,8 +71,6 @@ enum QadProbeError {
     GetRelayAddr {
         source: self::reportgen::GetRelayAddrError,
     },
-    #[error("Missing host in relay URL")]
-    MissingHost,
     #[error("QUIC connection failed")]
     Quic { source: iroh_relay::quic::Error },
     #[error("Receiver dropped")]
@@ -831,14 +829,15 @@ async fn run_probe_v4(
 ) -> n0_error::Result<(QadProbeReport, QadConn), QadProbeError> {
     use noq_proto::PathId;
 
-    let relay_addr = reportgen::get_relay_addr_ipv4(&dns_resolver, &relay)
+    let host = reportgen::get_quic_host(&relay)
+        .map_err(|source| e!(QadProbeError::GetRelayAddr { source }))?;
+    let relay_addr = reportgen::get_relay_addr_ipv4(&dns_resolver, &relay, &host)
         .await
         .map_err(|source| e!(QadProbeError::GetRelayAddr { source }))?;
 
     trace!(?relay_addr, "resolved relay server address");
-    let host = relay_tls_server_name(&relay).ok_or_else(|| e!(QadProbeError::MissingHost))?;
     let conn = quic_client
-        .create_conn(relay_addr.into(), &host)
+        .create_conn(relay_addr.into(), &tls_server_name(&host))
         .await
         .map_err(|source| e!(QadProbeError::Quic { source }))?;
 
@@ -897,14 +896,15 @@ async fn run_probe_v6(
 ) -> n0_error::Result<(QadProbeReport, QadConn), QadProbeError> {
     use noq_proto::PathId;
 
-    let relay_addr = reportgen::get_relay_addr_ipv6(&dns_resolver, &relay)
+    let host = reportgen::get_quic_host(&relay)
+        .map_err(|source| e!(QadProbeError::GetRelayAddr { source }))?;
+    let relay_addr = reportgen::get_relay_addr_ipv6(&dns_resolver, &relay, &host)
         .await
         .map_err(|source| e!(QadProbeError::GetRelayAddr { source }))?;
 
     trace!(?relay_addr, "resolved relay server address");
-    let host = relay_tls_server_name(&relay).ok_or_else(|| e!(QadProbeError::MissingHost))?;
     let conn = quic_client
-        .create_conn(relay_addr.into(), &host)
+        .create_conn(relay_addr.into(), &tls_server_name(&host))
         .await
         .map_err(|source| e!(QadProbeError::Quic { source }))?;
 
@@ -954,13 +954,14 @@ async fn run_probe_v6(
     ))
 }
 
+/// Returns the TLS server name for the QUIC address discovery server at `host`.
 #[cfg(not(wasm_browser))]
-fn relay_tls_server_name(relay: &RelayConfig) -> Option<std::borrow::Cow<'_, str>> {
-    // host_str() includes brackets around IPv6 literals.
-    match relay.url.host()? {
-        url::Host::Domain(name) => Some(name.into()),
-        url::Host::Ipv4(ip) => Some(ip.to_string().into()),
-        url::Host::Ipv6(ip) => Some(ip.to_string().into()),
+fn tls_server_name(host: &url::Host<String>) -> std::borrow::Cow<'_, str> {
+    // Host's Display impl includes brackets around IPv6 literals.
+    match host {
+        url::Host::Domain(name) => name.as_str().into(),
+        url::Host::Ipv4(ip) => ip.to_string().into(),
+        url::Host::Ipv6(ip) => ip.to_string().into(),
     }
 }
 
@@ -1014,15 +1015,346 @@ mod tests {
     use crate::net_report::probes::Probe;
 
     #[test]
-    fn relay_tls_server_names() {
-        for (url, expected) in [
-            ("https://relay.example.test", "relay.example.test"),
-            ("https://192.0.2.10", "192.0.2.10"),
-            ("https://[2001:db8::10]", "2001:db8::10"),
+    fn qad_tls_server_names() {
+        use iroh_relay::RelayQuicConfig;
+
+        for (url, quic_host, expected) in [
+            ("https://relay.example.test", None, "relay.example.test"),
+            ("https://192.0.2.10", None, "192.0.2.10"),
+            ("https://[2001:db8::10]", None, "2001:db8::10"),
+            (
+                "https://relay.example.test",
+                Some("qad.example.test"),
+                "qad.example.test",
+            ),
+            (
+                "https://relay.example.test",
+                Some("192.0.2.20"),
+                "192.0.2.20",
+            ),
+            (
+                "https://relay.example.test",
+                Some("2001:db8::20"),
+                "2001:db8::20",
+            ),
+            (
+                "https://relay.example.test",
+                Some("[2001:db8::20]"),
+                "2001:db8::20",
+            ),
         ] {
-            let relay = RelayConfig::from(url.parse::<RelayUrl>().unwrap());
-            assert_eq!(relay_tls_server_name(&relay).as_deref(), Some(expected));
+            let quic = match quic_host {
+                Some(host) => RelayQuicConfig::default().with_host(host),
+                None => RelayQuicConfig::default(),
+            };
+            let relay = RelayConfig::new(url.parse().unwrap(), Some(quic));
+            let host = reportgen::get_quic_host(&relay).unwrap();
+            assert_eq!(tls_server_name(&host), expected);
         }
+    }
+
+    /// A [`Resolver`] that answers A queries for fixed names, returns no addresses for any
+    /// other name, and records every name it is asked for.
+    ///
+    /// [`Resolver`]: iroh_dns::dns::Resolver
+    #[derive(Debug, Clone, Default)]
+    struct RecordingResolver {
+        v4: BTreeMap<String, Ipv4Addr>,
+        queried: Arc<std::sync::Mutex<BTreeSet<String>>>,
+    }
+
+    impl RecordingResolver {
+        fn new<'a>(v4: impl IntoIterator<Item = (&'a str, Ipv4Addr)>) -> Self {
+            Self {
+                v4: v4
+                    .into_iter()
+                    .map(|(name, addr)| (name.to_string(), addr))
+                    .collect(),
+                queried: Default::default(),
+            }
+        }
+
+        /// Returns the distinct names looked up so far.
+        fn queried(&self) -> BTreeSet<String> {
+            self.queried.lock().expect("poisoned").clone()
+        }
+    }
+
+    impl iroh_dns::dns::Resolver for RecordingResolver {
+        fn lookup_ipv4(
+            &self,
+            host: String,
+        ) -> n0_future::boxed::BoxFuture<
+            Result<iroh_dns::dns::BoxIter<Ipv4Addr>, iroh_dns::dns::DnsError>,
+        > {
+            let addrs: iroh_dns::dns::BoxIter<_> =
+                Box::new(self.v4.get(&host).copied().into_iter());
+            self.queried.lock().expect("poisoned").insert(host);
+            Box::pin(std::future::ready(Ok(addrs)))
+        }
+
+        fn lookup_ipv6(
+            &self,
+            host: String,
+        ) -> n0_future::boxed::BoxFuture<
+            Result<iroh_dns::dns::BoxIter<std::net::Ipv6Addr>, iroh_dns::dns::DnsError>,
+        > {
+            self.queried.lock().expect("poisoned").insert(host);
+            let addrs: iroh_dns::dns::BoxIter<_> = Box::new(std::iter::empty());
+            Box::pin(std::future::ready(Ok(addrs)))
+        }
+
+        fn lookup_txt(
+            &self,
+            host: String,
+        ) -> n0_future::boxed::BoxFuture<
+            Result<iroh_dns::dns::BoxIter<iroh_dns::dns::TxtRecordData>, iroh_dns::dns::DnsError>,
+        > {
+            self.queried.lock().expect("poisoned").insert(host);
+            let records: iroh_dns::dns::BoxIter<_> = Box::new(std::iter::empty());
+            Box::pin(std::future::ready(Ok(records)))
+        }
+
+        fn clear_cache(&self) {}
+
+        fn reset(&self) -> Box<dyn iroh_dns::dns::Resolver> {
+            Box::new(self.clone())
+        }
+    }
+
+    /// Returns a client TLS config that verifies the certificates of
+    /// [`server::testing::self_signed_tls_certs_and_config`], which are valid for
+    /// `localhost`, `127.0.0.1` and `::1` only, together with the matching server config.
+    ///
+    /// [`server::testing::self_signed_tls_certs_and_config`]: iroh_relay::server::testing::self_signed_tls_certs_and_config
+    fn verifying_tls_configs() -> (rustls::ClientConfig, rustls::ServerConfig) {
+        let (certs, server_crypto) =
+            iroh_relay::server::testing::self_signed_tls_certs_and_config();
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in certs {
+            roots.add(cert).unwrap();
+        }
+        let client_crypto = rustls::ClientConfig::builder_with_provider(default_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        (client_crypto, server_crypto)
+    }
+
+    /// The QAD probe dials the configured QUIC host, not the relay URL's host, and
+    /// presents it as TLS server name, while the report stays attributed to the relay.
+    #[tokio::test]
+    #[traced_test]
+    async fn qad_probe_uses_quic_host() -> Result {
+        use iroh_relay::{RelayQuicConfig, server};
+
+        let (client_crypto, server_crypto) = verifying_tls_configs();
+        let mut config = server::testing::server_config();
+        config.relay = None;
+        let quic = config.quic.as_mut().unwrap();
+        quic.bind_addr = (Ipv4Addr::LOCALHOST, 0).into();
+        quic.server_config = Some(server_crypto);
+        let server = server::Server::spawn(config).await?;
+        let quic_port = server.quic_addr().unwrap().port();
+
+        let ep = noq::Endpoint::client((Ipv4Addr::LOCALHOST, 0).into()).anyerr()?;
+        let client_addr = ep.local_addr().anyerr()?;
+        let client = QuicClient::new(ep.clone(), client_crypto);
+        let shutdown = CancellationToken::new();
+
+        // Both names lead to the QAD server, but its certificate is valid only for
+        // `localhost`: the probe can only succeed if it presents the QUIC host as TLS
+        // server name.
+        let resolver = RecordingResolver::new([
+            ("relay.iroh.test", Ipv4Addr::LOCALHOST),
+            ("localhost", Ipv4Addr::LOCALHOST),
+        ]);
+        let relay_url: RelayUrl = "https://relay.iroh.test".parse().unwrap();
+        let relay = RelayConfig::new(
+            relay_url.clone(),
+            Some(RelayQuicConfig::new(quic_port).with_host("localhost")),
+        );
+        // Without the QUIC host, the probe dials the relay URL's host.
+        let relay_without_quic_host =
+            RelayConfig::new(relay_url.clone(), Some(RelayQuicConfig::new(quic_port)));
+
+        let result = time::timeout(Duration::from_secs(10), async {
+            let with_host = run_probe_v4(
+                Arc::new(relay),
+                client.clone(),
+                DnsResolver::custom(resolver.clone()),
+                shutdown.clone(),
+            )
+            .await;
+            let queried_with_host = resolver.queried();
+            let without_host = run_probe_v4(
+                Arc::new(relay_without_quic_host),
+                client.clone(),
+                DnsResolver::custom(resolver.clone()),
+                shutdown.clone(),
+            )
+            .await;
+            (with_host, queried_with_host, without_host)
+        })
+        .await;
+
+        shutdown.cancel();
+        ep.close(0u32.into(), b"test complete");
+        let (_, server_result) = time::timeout(Duration::from_secs(5), async {
+            tokio::join!(ep.wait_idle(), server.shutdown())
+        })
+        .await
+        .expect("QAD test cleanup timed out");
+        server_result?;
+
+        let (with_host, queried_with_host, without_host) = result.expect("QAD probes timed out");
+        let (report, _conn) = with_host.expect("QAD probe with QUIC host failed");
+        assert_eq!(report.addr, client_addr);
+        assert_eq!(report.relay, relay_url);
+        assert_eq!(queried_with_host, BTreeSet::from(["localhost".to_string()]));
+
+        // The relay URL's host resolves to the same server, which refuses the TLS
+        // handshake for that server name.
+        let err = without_host
+            .map(|_| ())
+            .expect_err("QAD probe must fail on the relay URL's host");
+        assert!(
+            matches!(err, QadProbeError::Quic { .. }),
+            "expected a QUIC handshake error, got {err:#}"
+        );
+        assert_eq!(
+            resolver.queried(),
+            BTreeSet::from(["localhost".to_string(), "relay.iroh.test".to_string()])
+        );
+        Ok(())
+    }
+
+    /// The IPv6 QAD probe dials a QUIC host given as a bracketed IPv6 literal without any
+    /// DNS lookup, although the relay URL's host does not resolve.
+    #[tokio::test]
+    #[traced_test]
+    async fn qad_probe_v6_uses_quic_host_literal() -> Result {
+        use std::net::Ipv6Addr;
+
+        use iroh_relay::{RelayQuicConfig, server};
+
+        match std::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)) {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AddrNotAvailable => {
+                eprintln!("skipping IPv6 QAD probe: IPv6 loopback is unavailable ({err})");
+                return Ok(());
+            }
+            Err(err) => panic!("failed to bind IPv6 loopback: {err}"),
+        }
+
+        let (client_crypto, server_crypto) = verifying_tls_configs();
+        let mut config = server::testing::server_config();
+        config.relay = None;
+        let quic = config.quic.as_mut().unwrap();
+        // Dual-stack sockets cannot bind to ::1 on Windows.
+        quic.bind_addr = (Ipv6Addr::UNSPECIFIED, 0).into();
+        quic.server_config = Some(server_crypto);
+        let server = server::Server::spawn(config).await?;
+        let quic_port = server.quic_addr().unwrap().port();
+
+        let ep = noq::Endpoint::client((Ipv6Addr::UNSPECIFIED, 0).into()).anyerr()?;
+        let client_addr = SocketAddr::from((Ipv6Addr::LOCALHOST, ep.local_addr().anyerr()?.port()));
+        let client = QuicClient::new(ep.clone(), client_crypto);
+        let shutdown = CancellationToken::new();
+
+        let resolver = RecordingResolver::default();
+        let relay_url: RelayUrl = "https://relay.iroh.test".parse().unwrap();
+        let relay = RelayConfig::new(
+            relay_url.clone(),
+            Some(RelayQuicConfig::new(quic_port).with_host("[::1]")),
+        );
+
+        let result = time::timeout(
+            Duration::from_secs(5),
+            run_probe_v6(
+                Arc::new(relay),
+                client,
+                DnsResolver::custom(resolver.clone()),
+                shutdown.clone(),
+            ),
+        )
+        .await;
+
+        shutdown.cancel();
+        ep.close(0u32.into(), b"test complete");
+        let (_, server_result) = time::timeout(Duration::from_secs(5), async {
+            tokio::join!(ep.wait_idle(), server.shutdown())
+        })
+        .await
+        .expect("QAD test cleanup timed out");
+        server_result?;
+
+        let (report, _conn) = result
+            .expect("IPv6 QAD probe timed out")
+            .expect("IPv6 QAD probe with QUIC host failed");
+        assert_eq!(report.addr, client_addr);
+        assert_eq!(report.relay, relay_url);
+        assert!(resolver.queried().is_empty());
+        Ok(())
+    }
+
+    /// An unparsable QUIC host fails the probe instead of panicking.
+    #[tokio::test]
+    #[traced_test]
+    async fn qad_probe_invalid_quic_host() -> Result {
+        use iroh_relay::RelayQuicConfig;
+
+        let ep = noq::Endpoint::client((Ipv4Addr::LOCALHOST, 0).into()).anyerr()?;
+        let client = QuicClient::new(ep.clone(), iroh_relay::tls::make_dangerous_client_config());
+        let resolver = RecordingResolver::default();
+        for host in [
+            "",
+            "qad.example.test:7842",
+            "not a host",
+            "[::1",
+            "https://qad.example.test",
+        ] {
+            let relay = RelayConfig::new(
+                "https://relay.example.test".parse().unwrap(),
+                Some(RelayQuicConfig::default().with_host(host)),
+            );
+            let relay = Arc::new(relay);
+            for res in [
+                run_probe_v4(
+                    relay.clone(),
+                    client.clone(),
+                    DnsResolver::custom(resolver.clone()),
+                    CancellationToken::new(),
+                )
+                .await
+                .map(|_| ()),
+                run_probe_v6(
+                    relay.clone(),
+                    client.clone(),
+                    DnsResolver::custom(resolver.clone()),
+                    CancellationToken::new(),
+                )
+                .await
+                .map(|_| ()),
+            ] {
+                let err = res.expect_err("QAD probe with an invalid host must fail");
+                assert!(
+                    matches!(
+                        &err,
+                        QadProbeError::GetRelayAddr {
+                            source: reportgen::GetRelayAddrError::InvalidQuicHost { .. },
+                            ..
+                        }
+                    ),
+                    "unexpected error for {host:?}: {err:#}"
+                );
+            }
+        }
+        assert!(resolver.queried().is_empty());
+        ep.close(0u32.into(), b"test complete");
+        ep.wait_idle().await;
+        Ok(())
     }
 
     #[tokio::test]
